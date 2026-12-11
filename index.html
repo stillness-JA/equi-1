@@ -91,12 +91,12 @@
 
         <div class="input-group">
             <label for="user-id">學號 / 員工編號</label>
-            <input type="text" id="user-id" class="input-box" placeholder="請輸入學號或編號" autofocus>
+            <input type="text" id="user-id" class="input-box" placeholder="請輸入學號或編號" autocomplete="off" autofocus>
         </div>
 
         <div class="input-group">
             <label for="user-pwd">密碼</label>
-            <input type="password" id="user-pwd" class="input-box" placeholder="請輸入密碼">
+            <input type="password" id="user-pwd" class="input-box" placeholder="請輸入密碼" autocomplete="off">
         </div>
 
         <button type="button" id="btn-login" class="btn-submit">登入系統</button>
@@ -107,15 +107,12 @@
 <script>
     const API_URL = "https://script.google.com/macros/s/AKfycbzkyhOuqf9guo10dAMUtgTUFRvRhQ1PMvTVBwvDMMEE_xNr5MUSLPbzdG--RPVicFt-/exec";
 
-    // 只要進入首頁網址，一律強制清除舊的登入狀態，確保呈現未登入畫面
     localStorage.removeItem("EQUIP_USER");
-
-    window.addEventListener('pageshow', function() {
-        localStorage.removeItem("EQUIP_USER");
-    });
+    sessionStorage.removeItem("EQUIP_USER");
 
     document.addEventListener('DOMContentLoaded', function() {
         localStorage.removeItem("EQUIP_USER");
+        sessionStorage.removeItem("EQUIP_USER");
 
         const userIdInput = document.getElementById('user-id');
         const userPwdInput = document.getElementById('user-pwd');
@@ -139,30 +136,41 @@
             msgDiv.className = "msg-loading";
             msgDiv.innerText = "驗證帳號與密碼中...";
 
-            const loginUrl = API_URL + "?action=login&user_id=" + encodeURIComponent(userId) + "&password=" + encodeURIComponent(password);
-
-            fetch(loginUrl)
-                .then(function(res) { return res.json(); })
-                .then(function(res) {
-                    if (res.success && res.user) {
-                        localStorage.setItem("EQUIP_USER", JSON.stringify(res.user));
-                        msgDiv.className = "msg-success";
-                        msgDiv.innerText = "登入成功！歡迎 " + res.user.name + "，正在跳轉...";
-                        setTimeout(function() {
-                            window.location.href = "scan.html";
-                        }, 700);
-                    } else {
-                        loginBtn.disabled = false;
-                        msgDiv.className = "msg-error";
-                        msgDiv.innerText = res.message || "登入失敗，請確認帳號密碼。";
-                    }
+            fetch(API_URL, {
+                method: "POST",
+                headers: { "Content-Type": "text/plain;charset=utf-8" },
+                body: JSON.stringify({
+                    action: "login",
+                    user_id: userId,
+                    password: password
                 })
-                .catch(function(err) {
-                    console.error("Login Error:", err);
+            })
+            .then(function(res) { return res.json(); })
+            .then(function(res) {
+                if (res.success && res.user && res.token) {
+                    const sessionPayload = {
+                        id: res.user.id,
+                        name: res.user.name,
+                        role: res.user.role,
+                        token: res.token
+                    };
+                    sessionStorage.setItem("EQUIP_USER", JSON.stringify(sessionPayload));
+                    msgDiv.className = "msg-success";
+                    msgDiv.innerText = "登入成功！歡迎 " + res.user.name + "，正在跳轉...";
+                    setTimeout(function() {
+                        window.location.href = "scan.html";
+                    }, 600);
+                } else {
                     loginBtn.disabled = false;
                     msgDiv.className = "msg-error";
-                    msgDiv.innerText = "連線失敗，請檢查網路或系統設定。";
-                });
+                    msgDiv.innerText = res.message || "登入失敗，請確認帳號密碼。";
+                }
+            })
+            .catch(function(err) {
+                loginBtn.disabled = false;
+                msgDiv.className = "msg-error";
+                msgDiv.innerText = "連線失敗，請檢查網路或系統設定。";
+            });
         }
 
         loginBtn.addEventListener('click', executeLogin);
