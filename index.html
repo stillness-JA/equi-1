@@ -1,3 +1,4 @@
+            margin: 0;
 <!DOCTYPE html>
 <html lang="zh-TW">
 <head>
@@ -122,11 +123,18 @@
         userIdInput.value = "";
         userPwdInput.value = "";
 
-        function executeLogin() {
-            const userId = userIdInput.value.trim();
-            const password = userPwdInput.value.trim();
+        async function sha256Hex(message) {
+            const msgBuffer = new TextEncoder().encode(message);
+            const hashBuffer = await crypto.subtle.digest('SHA-256', msgBuffer);
+            const hashArray = Array.from(new Uint8Array(hashBuffer));
+            return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+        }
 
-            if (!userId || !password) {
+        async function executeLogin() {
+            const userId = userIdInput.value.trim();
+            const rawPassword = userPwdInput.value.trim();
+
+            if (!userId || !rawPassword) {
                 msgDiv.className = "msg-error";
                 msgDiv.innerText = "請完整輸入學號與密碼！";
                 return;
@@ -134,19 +142,23 @@
 
             loginBtn.disabled = true;
             msgDiv.className = "msg-loading";
-            msgDiv.innerText = "驗證帳號與密碼中...";
+            msgDiv.innerText = "加密驗證帳號與密碼中...";
 
-            fetch(API_URL, {
-                method: "POST",
-                headers: { "Content-Type": "text/plain;charset=utf-8" },
-                body: JSON.stringify({
-                    action: "login",
-                    user_id: userId,
-                    password: password
-                })
-            })
-            .then(function(res) { return res.json(); })
-            .then(function(res) {
+            try {
+                // 送出前先在前端轉為 64 碼 SHA-256 雜湊值，F12 Network Payload 不會暴露明文密碼
+                const hashedPassword = await sha256Hex(rawPassword);
+
+                const response = await fetch(API_URL, {
+                    method: "POST",
+                    headers: { "Content-Type": "text/plain;charset=utf-8" },
+                    body: JSON.stringify({
+                        action: "login",
+                        user_id: userId,
+                        password: hashedPassword
+                    })
+                });
+                const res = await response.json();
+
                 if (res.success && res.user && res.token) {
                     const sessionPayload = {
                         id: res.user.id,
@@ -165,12 +177,11 @@
                     msgDiv.className = "msg-error";
                     msgDiv.innerText = res.message || "登入失敗，請確認帳號密碼。";
                 }
-            })
-            .catch(function(err) {
+            } catch (err) {
                 loginBtn.disabled = false;
                 msgDiv.className = "msg-error";
                 msgDiv.innerText = "連線失敗，請檢查網路或系統設定。";
-            });
+            }
         }
 
         loginBtn.addEventListener('click', executeLogin);
