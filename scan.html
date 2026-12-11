@@ -137,14 +137,17 @@
     </div>
 
     <script>
-        const savedUserRaw = localStorage.getItem("EQUIP_USER");
-        if (!savedUserRaw) {
+        localStorage.removeItem("EQUIP_USER");
+        const savedUserRaw = sessionStorage.getItem("EQUIP_USER");
+        const currentUser = savedUserRaw ? JSON.parse(savedUserRaw) : null;
+        if (!currentUser || !currentUser.token) {
             window.location.replace("index.html");
         }
-        const currentUser = savedUserRaw ? JSON.parse(savedUserRaw) : { id: "", name: "", role: "user" };
-        const roleLower = (currentUser.role || "").toLowerCase().trim();
+        const roleLower = ((currentUser && currentUser.role) || "").toLowerCase().trim();
         const isAdmin = (roleLower === "admin" || roleLower === "管理者");
-        document.getElementById('user-display').textContent = `👤 ${currentUser.name} (${currentUser.id})`;
+        if (currentUser) {
+            document.getElementById('user-display').textContent = `👤 ${currentUser.name} (${currentUser.id})`;
+        }
     </script>
 
     <h2>📷 設備掃描借還</h2>
@@ -164,7 +167,7 @@
 
     <script>
         const API_URL = "https://script.google.com/macros/s/AKfycbzkyhOuqf9guo10dAMUtgTUFRvRhQ1PMvTVBwvDMMEE_xNr5MUSLPbzdG--RPVicFt-/exec";
-        const IDLE_LIMIT_SECONDS = 120; // 閒置 2 分鐘自動登出
+        const IDLE_LIMIT_SECONDS = 120;
 
         document.getElementById('records-link').innerText = isAdmin ? "📊 管理者總覽與借還紀錄" : "📋 我的借用與歸還紀錄";
 
@@ -198,7 +201,15 @@
         }, 1000);
 
         function logout() {
+            if (currentUser && currentUser.token) {
+                fetch(API_URL, {
+                    method: "POST",
+                    headers: { "Content-Type": "text/plain;charset=utf-8" },
+                    body: JSON.stringify({ action: "logout", token: currentUser.token })
+                }).catch(() => {});
+            }
             localStorage.removeItem("EQUIP_USER");
+            sessionStorage.removeItem("EQUIP_USER");
             window.location.replace("index.html");
         }
 
@@ -241,28 +252,39 @@
             const actionLabel = currentMode === "borrow" ? "借用" : "歸還";
             setResult(`讀取設備編號：${parsedId}\n正在處理【${actionLabel}】...`, "status-loading");
 
-            const requestUrl = `${API_URL}?id=${encodeURIComponent(parsedId)}&action=${currentMode}&user_id=${encodeURIComponent(currentUser.id)}`;
-
-            fetch(requestUrl)
-                .then(res => res.json())
-                .then(data => {
-                    isRequestingApi = false;
-                    resetIdleTimer();
-                    setResult(data.message, data.success ? "status-success" : "status-error");
-                    setTimeout(() => {
-                        isProcessing = false;
-                        setResult("請對準下一個 QR Code 進行掃描...", "status-idle");
-                    }, 3500);
+            fetch(API_URL, {
+                method: "POST",
+                headers: { "Content-Type": "text/plain;charset=utf-8" },
+                body: JSON.stringify({
+                    id: parsedId,
+                    action: currentMode,
+                    token: currentUser.token
                 })
-                .catch(err => {
-                    isRequestingApi = false;
-                    resetIdleTimer();
-                    setResult("連線失敗，請檢查網路或 Apps Script 權限！", "status-error");
-                    setTimeout(() => {
-                        isProcessing = false;
-                        setResult("請對準 QR Code 進行掃描...", "status-idle");
-                    }, 3500);
-                });
+            })
+            .then(res => res.json())
+            .then(data => {
+                isRequestingApi = false;
+                resetIdleTimer();
+                if (data.authError) {
+                    alert(data.message);
+                    logout();
+                    return;
+                }
+                setResult(data.message, data.success ? "status-success" : "status-error");
+                setTimeout(() => {
+                    isProcessing = false;
+                    setResult("請對準下一個 QR Code 進行掃描...", "status-idle");
+                }, 3500);
+            })
+            .catch(err => {
+                isRequestingApi = false;
+                resetIdleTimer();
+                setResult("連線失敗，請檢查網路或 Apps Script 權限！", "status-error");
+                setTimeout(() => {
+                    isProcessing = false;
+                    setResult("請對準 QR Code 進行掃描...", "status-idle");
+                }, 3500);
+            });
         }
 
         function startCamera(cameraId) {
