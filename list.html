@@ -65,7 +65,6 @@
         .btn-refresh { background-color: #007bff; color: white; }
         .btn-refresh:hover { background-color: #0056b3; }
 
-        /* 管理者專屬可點擊統計卡片 */
         .stats-grid {
             max-width: 950px;
             margin: 0 auto 22px;
@@ -214,14 +213,17 @@
     </div>
 
     <script>
-        const savedUserRaw = localStorage.getItem("EQUIP_USER");
-        if (!savedUserRaw) {
+        localStorage.removeItem("EQUIP_USER");
+        const savedUserRaw = sessionStorage.getItem("EQUIP_USER");
+        const currentUser = savedUserRaw ? JSON.parse(savedUserRaw) : null;
+        if (!currentUser || !currentUser.token) {
             window.location.replace("index.html");
         }
-        const currentUser = savedUserRaw ? JSON.parse(savedUserRaw) : { id: "", name: "", role: "user" };
-        const roleLower = (currentUser.role || "").toLowerCase().trim();
+        const roleLower = ((currentUser && currentUser.role) || "").toLowerCase().trim();
         const isAdminUser = (roleLower === "admin" || roleLower === "管理者");
-        document.getElementById('user-display').textContent = `👤 ${currentUser.name} (${currentUser.id})`;
+        if (currentUser) {
+            document.getElementById('user-display').textContent = `👤 ${currentUser.name} (${currentUser.id})`;
+        }
     </script>
 
     <h2 id="page-title">📋 借還狀態與紀錄查詢</h2>
@@ -231,7 +233,6 @@
         <button type="button" class="action-btn btn-refresh" onclick="fetchRecords()">🔄 重新整理</button>
     </div>
 
-    <!-- 管理者專屬可點擊統計看板 -->
     <div class="stats-grid" id="stats-grid" style="display: none;">
         <div class="stat-card total" id="card-all" onclick="switchAdminFilter('all')">
             <div class="stat-label">📦 所有設備數</div>
@@ -252,7 +253,6 @@
 
     <div id="msg">讀取最新資料中，請稍候...</div>
 
-    <!-- 區塊一：設備清冊 / 目前借用中設備 -->
     <div id="active-section" style="display: none;">
         <div class="section-header">
             <h3 class="section-title" id="active-title">📤 目前借用中設備</h3>
@@ -275,7 +275,6 @@
         </div>
     </div>
 
-    <!-- 區塊二：歷史借用與歸還紀錄 -->
     <div id="history-section" style="display: none;">
         <div class="section-header">
             <h3 class="section-title" id="history-title">🕒 歷史借還紀錄</h3>
@@ -299,11 +298,11 @@
 
     <script>
         const API_URL = "https://script.google.com/macros/s/AKfycbzkyhOuqf9guo10dAMUtgTUFRvRhQ1PMvTVBwvDMMEE_xNr5MUSLPbzdG--RPVicFt-/exec";
-        const IDLE_LIMIT_SECONDS = 120; // 閒置 2 分鐘自動登出
+        const IDLE_LIMIT_SECONDS = 120;
 
         let allEquipmentsData = [];
         let userBorrowedData = [];
-        let currentAdminTab = "borrowed"; // 'all' | 'borrowed' | 'available'
+        let currentAdminTab = "borrowed";
         let allHistoryLogs = [];
         let isFetching = false;
         let idleSeconds = IDLE_LIMIT_SECONDS;
@@ -332,11 +331,18 @@
         }, 1000);
 
         function logout() {
+            if (currentUser && currentUser.token) {
+                fetch(API_URL, {
+                    method: "POST",
+                    headers: { "Content-Type": "text/plain;charset=utf-8" },
+                    body: JSON.stringify({ action: "logout", token: currentUser.token })
+                }).catch(() => {});
+            }
             localStorage.removeItem("EQUIP_USER");
+            sessionStorage.removeItem("EQUIP_USER");
             window.location.replace("index.html");
         }
 
-        // 管理者點擊上方三張統計卡片切換檢視
         function switchAdminFilter(tab) {
             if (!isAdminUser) return;
             resetIdleTimer();
@@ -508,44 +514,55 @@
             activeSection.style.display = 'none';
             historySection.style.display = 'none';
 
-            const url = `${API_URL}?action=get_records&user_id=${encodeURIComponent(currentUser.id)}&role=${encodeURIComponent(currentUser.role || 'user')}`;
-
-            fetch(url)
-                .then(res => res.json())
-                .then(res => {
-                    isFetching = false;
-                    resetIdleTimer();
-
-                    if (res.success) {
-                        msg.style.display = 'none';
-
-                        if (res.isAdmin) {
-                            allEquipmentsData = res.allEquipments || res.borrowedList || [];
-                            document.getElementById('stat-total').textContent = res.totalCount || 0;
-                            document.getElementById('stat-borrowed').textContent = res.borrowedCount || 0;
-                            document.getElementById('stat-available').textContent = res.availableCount || 0;
-                            statsGrid.style.display = 'grid';
-                            switchAdminFilter(currentAdminTab);
-                        } else {
-                            userBorrowedData = res.borrowedList || [];
-                            renderActiveTable(userBorrowedData);
-                        }
-                        activeSection.style.display = 'block';
-
-                        if (Array.isArray(res.historyLogs)) {
-                            allHistoryLogs = res.historyLogs;
-                            renderHistoryTable(allHistoryLogs);
-                            historySection.style.display = 'block';
-                        }
-                    } else {
-                        msg.innerText = '讀取失敗：' + (res.message || '未知錯誤');
-                    }
+            fetch(API_URL, {
+                method: "POST",
+                headers: { "Content-Type": "text/plain;charset=utf-8" },
+                body: JSON.stringify({
+                    action: "get_records",
+                    token: currentUser.token
                 })
-                .catch(err => {
-                    isFetching = false;
-                    resetIdleTimer();
-                    msg.innerText = '網路或連線錯誤，無法載入紀錄。';
-                });
+            })
+            .then(res => res.json())
+            .then(res => {
+                isFetching = false;
+                resetIdleTimer();
+
+                if (res.authError) {
+                    alert(res.message);
+                    logout();
+                    return;
+                }
+
+                if (res.success) {
+                    msg.style.display = 'none';
+
+                    if (res.isAdmin) {
+                        allEquipmentsData = res.allEquipments || res.borrowedList || [];
+                        document.getElementById('stat-total').textContent = res.totalCount || 0;
+                        document.getElementById('stat-borrowed').textContent = res.borrowedCount || 0;
+                        document.getElementById('stat-available').textContent = res.availableCount || 0;
+                        statsGrid.style.display = 'grid';
+                        switchAdminFilter(currentAdminTab);
+                    } else {
+                        userBorrowedData = res.borrowedList || [];
+                        renderActiveTable(userBorrowedData);
+                    }
+                    activeSection.style.display = 'block';
+
+                    if (Array.isArray(res.historyLogs)) {
+                        allHistoryLogs = res.historyLogs;
+                        renderHistoryTable(allHistoryLogs);
+                        historySection.style.display = 'block';
+                    }
+                } else {
+                    msg.innerText = '讀取失敗：' + (res.message || '未知錯誤');
+                }
+            })
+            .catch(err => {
+                isFetching = false;
+                resetIdleTimer();
+                msg.innerText = '網路或連線錯誤，無法載入紀錄。';
+            });
         }
 
         fetchRecords();
