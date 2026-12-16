@@ -1,346 +1,194 @@
-function doPost(e) {
-  var params = {};
-  try {
-    if (e && e.postData && e.postData.contents) {
-      params = JSON.parse(e.postData.contents);
-    }
-  } catch (err) {
-    return createJsonResponse({ success: false, message: "無效的請求資料格式！" });
-  }
-
-  var action = (params.action || "").toLowerCase().trim();
-
-  // 從「專案設定 > 指令碼屬性」安全讀取試算表 ID，避免寫死在原始碼中
-  var scriptProps = PropertiesService.getScriptProperties();
-  var sheetId = scriptProps.getProperty("SHEET_ID");
-
-  if (!sheetId) {
-    return createJsonResponse({
-      success: false,
-      message: "【系統設定錯誤】尚未在專案設定的「指令碼屬性」中設定 SHEET_ID！"
-    });
-  }
-
-  var ss = SpreadsheetApp.openById(sheetId);
-  var userSheet = ss.getSheetByName("Users");
-  var eqSheet = ss.getSheetByName("Equipment_List");
-  var logSheet = ss.getSheetByName("Borrow_Logs");
-  var cache = CacheService.getScriptCache();
-
-  // ================= 1. POST 登入驗證並核發動態 Token (action=login) =================
-  if (action === "login") {
-    var checkId = params.user_id ? String(params.user_id).trim() : "";
-    var checkPwd = params.password ? String(params.password).trim() : "";
-
-    if (!checkId || !checkPwd) {
-      return createJsonResponse({ success: false, message: "請完整輸入學號與密碼！" });
-    }
-    if (!userSheet) {
-      return createJsonResponse({ success: false, message: "找不到工作表「Users」" });
-    }
-
-    var users = userSheet.getDataRange().getValues();
-    for (var u = 1; u < users.length; u++) {
-      var uid = String(users[u][0] !== undefined ? users[u][0] : "").trim();
-      if (uid === checkId) {
-        var uName = String(users[u][1] || checkId).trim();
-        var uRole = String(users[u][2] || "student").trim();
-        var uStatus = String(users[u][3] || "").replace(/\s+/g, "");
-        var uPwd = String(users[u][4] !== undefined ? users[u][4] : "").trim();
-
-        if (uStatus === "不啟用" || uStatus === "停權" || uStatus === "無效" || uStatus === "鎖定") {
-          return createJsonResponse({ success: false, message: "此帳號目前為「" + uStatus + "」狀態，無法借用設備！" });
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>設備管理系統 - 登入</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #f4f6f9;
+            margin: 0;
+            padding: 15px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-height: 95vh;
         }
-        if (!uPwd) {
-          return createJsonResponse({ success: false, message: "此帳號尚未設定密碼（未開通），請聯繫管理員！" });
+        .login-wrapper {
+            flex: 1;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            width: 100%;
         }
-        if (uPwd !== checkPwd) {
-          return createJsonResponse({ success: false, message: "密碼錯誤，請重新輸入！" });
+        .login-card {
+            background: white;
+            padding: 32px 26px;
+            border-radius: 16px;
+            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.08);
+            width: 100%;
+            max-width: 380px;
+            text-align: center;
         }
-
-        // 產生一次性隨機 Session Token，綁定真實身分與權限存入快取（效期 1800 秒 = 30 分鐘）
-        var sessionToken = Utilities.getUuid();
-        var sessionData = JSON.stringify({ id: uid, name: uName, role: uRole });
-        cache.put("TOKEN_" + sessionToken, sessionData, 1800);
-
-        return createJsonResponse({
-          success: true,
-          message: "登入成功",
-          token: sessionToken,
-          user: { id: uid, name: uName, role: uRole }
-        });
-      }
-    }
-    return createJsonResponse({ success: false, message: "查無此學號/代號「" + checkId + "」" });
-  }
-
-  // ================= 以下所有操作皆強制驗證動態 Token =================
-  var token = params.token ? String(params.token).trim() : "";
-
-  if (action === "logout") {
-    if (token) cache.remove("TOKEN_" + token);
-    return createJsonResponse({ success: true, message: "已安全登出" });
-  }
-
-  var verifiedSession = verifySessionToken(cache, token);
-  if (!verifiedSession) {
-    return createJsonResponse({
-      success: false,
-      authError: true,
-      message: "【驗證失效】登入憑證已過期或無效，請重新登入！"
-    });
-  }
-
-  // 每次有效操作自動延長 Token 效期
-  cache.put("TOKEN_" + token, JSON.stringify(verifiedSession), 1800);
-
-  // 真實身分與角色完全由後端 Token 決定，絕不信任前端傳入的 user_id 或 role
-  var authUserId = verifiedSession.id;
-  var authRole = (verifiedSession.role || "").toLowerCase().trim();
-  var isAdmin = (authRole === "admin" || authRole === "管理者");
-
-  // ================= 2. 依權限取得設備狀態與借還紀錄 (action=get_records) =================
-  if (action === "get_records" || action === "list_borrowed") {
-    try {
-      if (!eqSheet) return createJsonResponse({ success: false, message: "找不到工作表「Equipment_List」" });
-
-      var eqData = eqSheet.getDataRange().getValues();
-      var allEquipments = [];
-      var borrowedList = [];
-      var totalCount = 0;
-      var availableCount = 0;
-
-      for (var i = 1; i < eqData.length; i++) {
-        var eqId = String(eqData[i][0] !== undefined ? eqData[i][0] : "").trim();
-        if (!eqId) continue;
-
-        totalCount++;
-
-        var rawStatus = String(eqData[i][2] !== undefined ? eqData[i][2] : "").replace(/\s+/g, "");
-        var isBorrowed = (rawStatus === "借出中" || rawStatus === "已借出" || rawStatus === "借出");
-        var isAvailable = (rawStatus === "可借用" || rawStatus === "可借" || rawStatus === "");
-
-        if (isAvailable) availableCount++;
-
-        var bId = String(eqData[i][5] || "").trim();
-        var itemObj = {
-          id: eqId,
-          status: isBorrowed ? "借出中" : (isAvailable ? "可借用" : String(eqData[i][2] || "").trim()),
-          isBorrowed: isBorrowed,
-          isAvailable: isAvailable,
-          name: String(eqData[i][3] || "").trim(),
-          brand: String(eqData[i][4] || "").trim(),
-          borrowerId: bId,
-          borrowerName: String(eqData[i][6] || "").trim(),
-          borrowTime: formatDateCell(eqData[i][7])
-        };
-
-        if (isAdmin) {
-          allEquipments.push(itemObj);
+        h2 { margin: 0 0 8px; color: #333; }
+        p { color: #666; font-size: 14px; margin: 0 0 25px; }
+        .input-group { margin-bottom: 18px; text-align: left; }
+        .input-group label {
+            display: block;
+            font-size: 14px;
+            color: #495057;
+            margin-bottom: 6px;
+            font-weight: 600;
         }
-
-        if (isBorrowed && (isAdmin || bId === authUserId)) {
-          borrowedList.push(itemObj);
+        .input-box {
+            width: 100%;
+            padding: 12px 14px;
+            border: 1px solid #ced4da;
+            border-radius: 8px;
+            font-size: 16px;
+            outline: none;
+            transition: border-color 0.2s, box-shadow 0.2s;
         }
-      }
-
-      var historyLogs = [];
-      if (logSheet) {
-        var logData = logSheet.getDataRange().getValues();
-        for (var j = logData.length - 1; j >= 1; j--) {
-          var logEqId = String(logData[j][1] || "").trim();
-          if (!logEqId) continue;
-
-          var logUserId = String(logData[j][3] || "").trim();
-          if (isAdmin || logUserId === authUserId) {
-            var retTime = formatDateCell(logData[j][6]);
-            historyLogs.push({
-              logId: String(logData[j][0] || "").trim(),
-              equipmentId: logEqId,
-              equipmentName: String(logData[j][2] || "").trim(),
-              userId: logUserId,
-              userName: String(logData[j][4] || "").trim(),
-              borrowTime: formatDateCell(logData[j][5]),
-              returnTime: retTime === "無紀錄" ? "尚未歸還" : retTime
-            });
-          }
+        .input-box:focus {
+            border-color: #007bff;
+            box-shadow: 0 0 0 3px rgba(0, 123, 255, 0.15);
         }
-      }
-
-      var responseObj = {
-        success: true,
-        isAdmin: isAdmin,
-        borrowedList: borrowedList,
-        historyLogs: historyLogs
-      };
-
-      if (isAdmin) {
-        responseObj.allEquipments = allEquipments;
-        responseObj.totalCount = totalCount;
-        responseObj.borrowedCount = borrowedList.length;
-        responseObj.availableCount = availableCount;
-      }
-
-      return createJsonResponse(responseObj);
-    } catch (err) {
-      return createJsonResponse({ success: false, message: "後端錯誤：" + err.toString() });
-    }
-  }
-
-  // ================= 3. 設備借還 (borrow / return / auto) =================
-  var equipmentId = params.id ? String(params.id).trim() : null;
-  var mode = (action || "auto").toLowerCase().trim();
-
-  if (!equipmentId) return createJsonResponse({ success: false, message: "【操作失敗】未提供設備編號" });
-
-  var lock = LockService.getScriptLock();
-  try {
-    lock.waitLock(10000);
-  } catch (err) {
-    return createJsonResponse({ success: false, message: "【系統繁忙】請稍候再試。" });
-  }
-
-  try {
-    if (!eqSheet) return createJsonResponse({ success: false, message: "找不到工作表「Equipment_List」" });
-
-    var eqData = eqSheet.getDataRange().getValues();
-    var timeStamp = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy-MM-dd HH:mm:ss");
-
-    for (var i = 1; i < eqData.length; i++) {
-      var currentId = String(eqData[i][0] !== undefined ? eqData[i][0] : "").trim();
-
-      if (currentId === equipmentId) {
-        var rawStatus = String(eqData[i][2] !== undefined ? eqData[i][2] : "").replace(/\s+/g, "");
-        var eqName = eqData[i][3] ? String(eqData[i][3]).trim() : "未命名設備";
-        var eqBrand = eqData[i][4] ? String(eqData[i][4]).trim() : "";
-        var fullName = (eqBrand ? eqBrand + " " : "") + eqName;
-        var rowNumber = i + 1;
-
-        var isBorrowed = (rawStatus === "借出中" || rawStatus === "已借出" || rawStatus === "借出");
-        var isAvailable = (rawStatus === "可借用" || rawStatus === "可借" || rawStatus === "");
-
-        var targetAction = mode;
-        if (mode === "auto") {
-          targetAction = isAvailable ? "borrow" : (isBorrowed ? "return" : "");
+        .btn-submit {
+            width: 100%;
+            padding: 12px;
+            margin-top: 6px;
+            background-color: #007bff;
+            color: white;
+            border: none;
+            border-radius: 8px;
+            font-size: 16px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: background-color 0.2s;
         }
-
-        // ---------- 執行借用 ----------
-        if (targetAction === "borrow") {
-          if (!isAvailable) {
-            return createJsonResponse({
-              success: false,
-              message: "【借用失敗】設備「" + fullName + "」狀態為「" + rawStatus + "」，非可借用狀態！"
-            });
-          }
-
-          var userName = verifiedSession.name || getUserName(userSheet, authUserId);
-
-          eqSheet.getRange(rowNumber, 3).setValue("借出中");
-          eqSheet.getRange(rowNumber, 6, 1, 3).setValues([[authUserId, userName, timeStamp]]);
-
-          if (logSheet) {
-            var logId = "L" + new Date().getTime();
-            logSheet.appendRow([logId, equipmentId, fullName, authUserId, userName, timeStamp, ""]);
-          }
-
-          return createJsonResponse({
-            success: true,
-            action: "borrow",
-            message: "【借用成功】\n設備：" + fullName + "\n借用人：" + userName + " (" + authUserId + ")\n時間：" + timeStamp,
-            time: timeStamp
-          });
+        .btn-submit:hover { background-color: #0056b3; }
+        .btn-submit:disabled { background-color: #adb5bd; cursor: not-allowed; }
+        #login-msg {
+            margin-top: 15px;
+            font-size: 14px;
+            min-height: 20px;
+            font-weight: 500;
+            line-height: 1.4;
         }
+        .msg-error { color: #dc3545; }
+        .msg-loading { color: #007bff; }
+        .msg-success { color: #28a745; }
+    </style>
+</head>
+<body>
 
-        // ---------- 執行歸還（嚴格驗證必須為原借用人本人） ----------
-        if (targetAction === "return") {
-          if (!isBorrowed) {
-            return createJsonResponse({
-              success: false,
-              message: "【歸還失敗】設備「" + fullName + "」目前為「" + rawStatus + "」，無需歸還。"
-            });
-          }
+<div class="login-wrapper">
+    <div class="login-card">
+        <h2>🏫 設備借還系統</h2>
+        <p>請輸入學號與密碼進行身分驗證</p>
 
-          var prevBorrowerId = String(eqData[i][5] !== undefined ? eqData[i][5] : "").trim();
-          var prevBorrowerName = String(eqData[i][6] !== undefined ? eqData[i][6] : "").trim();
-          var prevDisplay = prevBorrowerName ? (prevBorrowerName + " (" + prevBorrowerId + ")") : prevBorrowerId;
+        <div class="input-group">
+            <label for="user-id">學號 / 員工編號</label>
+            <input type="text" id="user-id" class="input-box" placeholder="請輸入學號或編號" autocomplete="off" autofocus>
+        </div>
 
-          if (prevBorrowerId && prevBorrowerId !== authUserId) {
-            return createJsonResponse({
-              success: false,
-              message: "【歸還失敗】權限不符！\n此設備由「" + prevDisplay + "」借出，必須由原借用人本人掃描歸還！"
-            });
-          }
+        <div class="input-group">
+            <label for="user-pwd">密碼</label>
+            <input type="password" id="user-pwd" class="input-box" placeholder="請輸入密碼" autocomplete="off">
+        </div>
 
-          eqSheet.getRange(rowNumber, 3).setValue("可借用");
-          eqSheet.getRange(rowNumber, 6, 1, 3).setValues([["", "", ""]]);
+        <button type="button" id="btn-login" class="btn-submit">登入系統</button>
+        <div id="login-msg"></div>
+    </div>
+</div>
 
-          if (logSheet) {
-            var logData = logSheet.getDataRange().getValues();
-            for (var j = logData.length - 1; j >= 1; j--) {
-              if (String(logData[j][1]).trim() === equipmentId && String(logData[j][6]).trim() === "") {
-                logSheet.getRange(j + 1, 7).setValue(timeStamp);
-                break;
-              }
+<script>
+    const API_URL = "https://script.google.com/macros/s/AKfycbzkyhOuqf9guo10dAMUtgTUFRvRhQ1PMvTVBwvDMMEE_xNr5MUSLPbzdG--RPVicFt-/exec";
+
+    localStorage.removeItem("EQUIP_USER");
+    sessionStorage.removeItem("EQUIP_USER");
+
+    document.addEventListener('DOMContentLoaded', function() {
+        localStorage.removeItem("EQUIP_USER");
+        sessionStorage.removeItem("EQUIP_USER");
+
+        const userIdInput = document.getElementById('user-id');
+        const userPwdInput = document.getElementById('user-pwd');
+        const loginBtn = document.getElementById('btn-login');
+        const msgDiv = document.getElementById('login-msg');
+
+        userIdInput.value = "";
+        userPwdInput.value = "";
+
+        function executeLogin() {
+            const userId = userIdInput.value.trim();
+            const password = userPwdInput.value.trim();
+
+            if (!userId || !password) {
+                msgDiv.className = "msg-error";
+                msgDiv.innerText = "請完整輸入學號與密碼！";
+                return;
             }
-          }
 
-          return createJsonResponse({
-            success: true,
-            action: "return",
-            message: "【歸還成功】\n設備：" + fullName + "\n借用人：" + (prevDisplay || authUserId) + " 已完成歸還",
-            time: timeStamp
-          });
+            loginBtn.disabled = true;
+            msgDiv.className = "msg-loading";
+            msgDiv.innerText = "驗證帳號與密碼中...";
+
+            fetch(API_URL, {
+                method: "POST",
+                headers: { "Content-Type": "text/plain;charset=utf-8" },
+                body: JSON.stringify({
+                    action: "login",
+                    user_id: userId,
+                    password: password
+                })
+            })
+            .then(function(res) { return res.json(); })
+            .then(function(res) {
+                if (res.success && res.user && res.token) {
+                    const sessionPayload = {
+                        id: res.user.id,
+                        name: res.user.name,
+                        role: res.user.role,
+                        token: res.token
+                    };
+                    sessionStorage.setItem("EQUIP_USER", JSON.stringify(sessionPayload));
+                    msgDiv.className = "msg-success";
+                    msgDiv.innerText = "登入成功！歡迎 " + res.user.name + "，正在跳轉...";
+                    setTimeout(function() {
+                        window.location.href = "scan.html";
+                    }, 600);
+                } else {
+                    loginBtn.disabled = false;
+                    msgDiv.className = "msg-error";
+                    msgDiv.innerText = res.message || "登入失敗，請確認帳號密碼。";
+                }
+            })
+            .catch(function(err) {
+                loginBtn.disabled = false;
+                msgDiv.className = "msg-error";
+                msgDiv.innerText = "連線失敗，請檢查網路或系統設定。";
+            });
         }
 
-        return createJsonResponse({
-          success: false,
-          message: "【操作失敗】設備狀態異常：「" + rawStatus + "」"
+        loginBtn.addEventListener('click', executeLogin);
+
+        userIdInput.addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                userPwdInput.focus();
+            }
         });
-      }
-    }
 
-    return createJsonResponse({
-      success: false,
-      message: "【查詢失敗】在「Equipment_List」A 欄找不到設備編號：「" + equipmentId + "」"
+        userPwdInput.addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                executeLogin();
+            }
+        });
     });
-  } finally {
-    lock.releaseLock();
-  }
-}
-
-function verifySessionToken(cache, token) {
-  if (!token) return null;
-  var raw = cache.get("TOKEN_" + token);
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch (e) {
-    return null;
-  }
-}
-
-function formatDateCell(val) {
-  if (val instanceof Date && !isNaN(val.getTime())) {
-    return Utilities.formatDate(val, "Asia/Taipei", "yyyy-MM-dd HH:mm:ss");
-  } else if (val !== undefined && val !== null && String(val).trim() !== "") {
-    return String(val).trim();
-  }
-  return "無紀錄";
-}
-
-function getUserName(userSheet, userId) {
-  if (!userSheet) return userId;
-  var users = userSheet.getDataRange().getValues();
-  for (var k = 1; k < users.length; k++) {
-    var uid = String(users[k][0] !== undefined ? users[k][0] : "").trim();
-    if (uid === userId) {
-      return String(users[k][1] || userId).trim();
-    }
-  }
-  return userId;
-}
-
-function createJsonResponse(obj) {
-  return ContentService.createTextOutput(JSON.stringify(obj))
-    .setMimeType(ContentService.MimeType.JSON);
-}
+</script>
+</body>
+</html>
