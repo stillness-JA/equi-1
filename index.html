@@ -4,6 +4,12 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>設備管理系統 - 登入</title>
+    <script>
+        if (/Line/i.test(navigator.userAgent) && !location.search.includes("openExternalBrowser=1")) {
+            const sep = location.search ? "&" : "?";
+            location.replace(location.href + sep + "openExternalBrowser=1");
+        }
+    </script>
     <style>
         * { box-sizing: border-box; }
         body {
