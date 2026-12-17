@@ -264,9 +264,15 @@
             isRequestingApi = true;
             resetIdleTimer();
 
-            if (navigator.vibrate) navigator.vibrate(80);
+            try {
+                html5QrCode.pause(true);
+            } catch (e) {}
 
-            let parsedId = decodedText;
+            try {
+                if (navigator.vibrate) navigator.vibrate(80);
+            } catch (e) {}
+
+            let parsedId = String(decodedText || "");
             if (parsedId.includes("text=")) {
                 parsedId = parsedId.split("text=")[1].split("&")[0];
             } else if (parsedId.includes("id=")) {
@@ -277,6 +283,9 @@
             const actionLabel = currentMode === "borrow" ? "借用" : "歸還";
             setResult(`讀取設備編號：${parsedId}\n正在處理【${actionLabel}】...`, "status-loading");
 
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 12000);
+
             fetch(API_URL, {
                 method: "POST",
                 headers: { "Content-Type": "text/plain;charset=utf-8" },
@@ -284,10 +293,12 @@
                     id: parsedId,
                     action: currentMode,
                     token: currentUser.token
-                })
+                }),
+                signal: controller.signal
             })
             .then(res => res.json())
             .then(data => {
+                clearTimeout(timeoutId);
                 isRequestingApi = false;
                 resetIdleTimer();
                 if (data.authError) {
@@ -296,20 +307,29 @@
                     return;
                 }
                 setResult(data.message, data.success ? "status-success" : "status-error");
-                setTimeout(() => {
-                    isProcessing = false;
-                    setResult("請對準下一個 QR Code 進行掃描...", "status-idle");
-                }, 3500);
+                resumeAfterDelay();
             })
             .catch(err => {
+                clearTimeout(timeoutId);
                 isRequestingApi = false;
                 resetIdleTimer();
-                setResult("連線失敗，請檢查網路或 Apps Script 權限！", "status-error");
-                setTimeout(() => {
-                    isProcessing = false;
-                    setResult("請對準 QR Code 進行掃描...", "status-idle");
-                }, 3500);
+                const isTimeout = err && err.name === "AbortError";
+                setResult(
+                    isTimeout ? "連線逾時（超過 12 秒），請重新掃描。" : "連線失敗，請檢查網路或 Apps Script 權限！",
+                    "status-error"
+                );
+                resumeAfterDelay();
             });
+        }
+
+        function resumeAfterDelay() {
+            setTimeout(() => {
+                isProcessing = false;
+                try {
+                    html5QrCode.resume();
+                } catch (e) {}
+                setResult("請對準下一個 QR Code 進行掃描...", "status-idle");
+            }, 3500);
         }
 
         function populateCameraList() {
