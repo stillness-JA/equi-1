@@ -265,10 +265,6 @@
             resetIdleTimer();
 
             try {
-                html5QrCode.pause(true);
-            } catch (e) {}
-
-            try {
                 if (navigator.vibrate) navigator.vibrate(80);
             } catch (e) {}
 
@@ -325,9 +321,6 @@
         function resumeAfterDelay() {
             setTimeout(() => {
                 isProcessing = false;
-                try {
-                    html5QrCode.resume();
-                } catch (e) {}
                 setResult("請對準下一個 QR Code 進行掃描...", "status-idle");
             }, 3500);
         }
