@@ -131,3 +131,244 @@
         #result-box {
             margin: 15px auto 0;
             max-width: 420px;
+            padding: 12px 14px;
+            border-radius: 8px;
+            background: #ffffff;
+            border: 1px solid #e9ecef;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.05);
+            font-size: 14px;
+            line-height: 1.5;
+            min-height: 60px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            white-space: pre-wrap;
+            font-weight: 600;
+            color: #495057;
+        }
+        .status-idle { color: #6c757d; }
+        .status-loading { color: #007bff; }
+        .status-success { color: #1e7e34; background-color: #d4edda !important; border-color: #c3e6cb !important; }
+        .status-error { color: #bd2130; background-color: #f8d7da !important; border-color: #f5c6cb !important; }
+    </style>
+</head>
+<body>
+
+    <div class="user-bar">
+        <span id="user-display"></span>
+        <button type="button" class="btn-logout" onclick="logout()">登出</button>
+    </div>
+
+    <script>
+        localStorage.removeItem("EQUIP_USER");
+        const savedUserRaw = sessionStorage.getItem("EQUIP_USER");
+        const currentUser = savedUserRaw ? JSON.parse(savedUserRaw) : null;
+        if (!currentUser || !currentUser.token) {
+            window.location.replace("index.html");
+        }
+        const roleLower = ((currentUser && currentUser.role) || "").toLowerCase().trim();
+        const isAdmin = (roleLower === "admin" || roleLower === "管理者");
+        if (currentUser) {
+            document.getElementById('user-display').textContent = `👤 ${currentUser.name} (${currentUser.id})`;
+        }
+    </script>
+
+    <h2>📷 設備掃描借還</h2>
+
+    <div class="mode-container">
+        <button type="button" id="btn-borrow" class="mode-btn active-borrow" onclick="setMode('borrow')">📤 借用模式</button>
+        <button type="button" id="btn-return" class="mode-btn" onclick="setMode('return')">📥 歸還模式</button>
+    </div>
+
+    <div>
+        <a href="list.html" id="records-link" class="query-link">📋 查看借還紀錄</a>
+    </div>
+
+    <select id="camera-select"></select>
+    <button type="button" id="btn-retry-camera" onclick="startCameraAuto()">🔄 點擊啟動 / 重試相機</button>
+    <div id="reader"></div>
+    <div id="result-box" class="status-idle">相機啟動中，請稍候...</div>
+
+    <script>
+        const API_URL = "https://script.google.com/macros/s/AKfycbzkyhOuqf9guo10dAMUtgTUFRvRhQ1PMvTVBwvDMMEE_xNr5MUSLPbzdG--RPVicFt-/exec";
+        const IDLE_LIMIT_SECONDS = 120;
+
+        document.getElementById('records-link').innerText = isAdmin ? "📊 管理者總覽與借還紀錄" : "📋 我的借用與歸還紀錄";
+
+        let isProcessing = false;
+        let isRequestingApi = false;
+        let currentMode = "borrow";
+        let idleSeconds = IDLE_LIMIT_SECONDS;
+
+        const resultBox = document.getElementById('result-box');
+        const cameraSelect = document.getElementById('camera-select');
+        const retryBtn = document.getElementById('btn-retry-camera');
+        const html5QrCode = new Html5Qrcode("reader");
+        const config = { fps: 10 };
+
+        function resetIdleTimer() {
+            idleSeconds = IDLE_LIMIT_SECONDS;
+        }
+
+        ['click', 'touchstart', 'keypress', 'scroll'].forEach(evt => {
+            window.addEventListener(evt, resetIdleTimer, { passive: true });
+        });
+
+        setInterval(() => {
+            if (isRequestingApi) {
+                resetIdleTimer();
+                return;
+            }
+            idleSeconds--;
+            if (idleSeconds <= 0) {
+                logout();
+            }
+        }, 1000);
+
+        function logout() {
+            if (currentUser && currentUser.token) {
+                fetch(API_URL, {
+                    method: "POST",
+                    headers: { "Content-Type": "text/plain;charset=utf-8" },
+                    body: JSON.stringify({ action: "logout", token: currentUser.token })
+                }).catch(() => {});
+            }
+            localStorage.removeItem("EQUIP_USER");
+            sessionStorage.removeItem("EQUIP_USER");
+            window.location.replace("index.html");
+        }
+
+        function setMode(mode) {
+            resetIdleTimer();
+            currentMode = mode;
+            const btnBorrow = document.getElementById('btn-borrow');
+            const btnReturn = document.getElementById('btn-return');
+
+            if (mode === 'borrow') {
+                btnBorrow.className = "mode-btn active-borrow";
+                btnReturn.className = "mode-btn";
+            } else {
+                btnBorrow.className = "mode-btn";
+                btnReturn.className = "mode-btn active-return";
+            }
+        }
+
+        function setResult(message, statusClass) {
+            resultBox.className = statusClass;
+            resultBox.innerText = message;
+        }
+
+        function onScanSuccess(decodedText) {
+            if (isProcessing) return;
+            isProcessing = true;
+            isRequestingApi = true;
+            resetIdleTimer();
+
+            try {
+                if (navigator.vibrate) navigator.vibrate(80);
+            } catch (e) {}
+
+            let parsedId = String(decodedText || "");
+            if (parsedId.includes("text=")) {
+                parsedId = parsedId.split("text=")[1].split("&")[0];
+            } else if (parsedId.includes("id=")) {
+                parsedId = parsedId.split("id=")[1].split("&")[0];
+            }
+            parsedId = parsedId.trim();
+
+            const actionLabel = currentMode === "borrow" ? "借用" : "歸還";
+            setResult(`讀取設備編號：${parsedId}\n正在處理【${actionLabel}】...`, "status-loading");
+
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+            fetch(API_URL, {
+                method: "POST",
+                headers: { "Content-Type": "text/plain;charset=utf-8" },
+                body: JSON.stringify({
+                    id: parsedId,
+                    action: currentMode,
+                    token: currentUser.token
+                }),
+                signal: controller.signal
+            })
+            .then(res => res.json())
+            .then(data => {
+                clearTimeout(timeoutId);
+                isRequestingApi = false;
+                resetIdleTimer();
+                if (data.authError) {
+                    alert(data.message);
+                    logout();
+                    return;
+                }
+                setResult(data.message, data.success ? "status-success" : "status-error");
+                resumeAfterDelay();
+            })
+            .catch(err => {
+                clearTimeout(timeoutId);
+                isRequestingApi = false;
+                resetIdleTimer();
+                const isTimeout = err && err.name === "AbortError";
+                setResult(
+                    isTimeout ? "連線逾時（超過 12 秒），請重新掃描。" : "連線失敗，請檢查網路或 Apps Script 權限！",
+                    "status-error"
+                );
+                resumeAfterDelay();
+            });
+        }
+
+        function resumeAfterDelay() {
+            setTimeout(() => {
+                isProcessing = false;
+                setResult("請對準下一個 QR Code 進行掃描...", "status-idle");
+            }, 3500);
+        }
+
+        function populateCameraList() {
+            Html5Qrcode.getCameras().then(devices => {
+                if (devices && devices.length > 1) {
+                    cameraSelect.innerHTML = "";
+                    devices.forEach((device, index) => {
+                        const option = document.createElement('option');
+                        option.value = device.id;
+                        option.text = device.label || `相機 ${index + 1}`;
+                        cameraSelect.appendChild(option);
+                    });
+                    cameraSelect.style.display = "inline-block";
+                    cameraSelect.onchange = () => {
+                        resetIdleTimer();
+                        html5QrCode.stop().then(() => {
+                            html5QrCode.start(cameraSelect.value, config, onScanSuccess, () => {})
+                                .then(() => setResult("請對準 QR Code 進行掃描...", "status-idle"))
+                                .catch(e => setResult("切換相機失敗：" + (e.name || e), "status-error"));
+                        }).catch(() => {});
+                    };
+                }
+            }).catch(() => {});
+        }
+
+        async function startCameraAuto() {
+            retryBtn.style.display = "none";
+            setResult("正在啟動後鏡頭...", "status-loading");
+            try {
+                await html5QrCode.start({ facingMode: "environment" }, config, onScanSuccess, () => {});
+                setResult("請對準 QR Code 進行掃描...", "status-idle");
+                populateCameraList();
+            } catch (err1) {
+                try {
+                    await html5QrCode.start({ facingMode: "user" }, config, onScanSuccess, () => {});
+                    setResult("已啟動前鏡頭，請對準 QR Code 進行掃描...", "status-idle");
+                    populateCameraList();
+                } catch (err2) {
+                    const errCode = (err2 && err2.name) ? err2.name : String(err2);
+                    setResult("無法讀取相機（" + errCode + "）。\n請確認已用 Safari/Chrome 開啟並允許相機權限。", "status-error");
+                    retryBtn.style.display = "inline-block";
+                }
+            }
+        }
+
+        startCameraAuto();
+    </script>
+</body>
+</html>
