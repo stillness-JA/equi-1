@@ -85,6 +85,7 @@
         }
 
         #camera-select {
+            display: none;
             margin-bottom: 12px;
             padding: 8px;
             font-size: 14px;
@@ -93,6 +94,19 @@
             width: 100%;
             max-width: 420px;
             background-color: white;
+        }
+
+        #btn-retry-camera {
+            display: none;
+            margin: 0 auto 12px;
+            padding: 8px 18px;
+            font-size: 14px;
+            font-weight: bold;
+            border: none;
+            border-radius: 20px;
+            background-color: #007bff;
+            color: #ffffff;
+            cursor: pointer;
         }
 
         #reader {
@@ -162,6 +176,7 @@
     </div>
 
     <select id="camera-select"></select>
+    <button type="button" id="btn-retry-camera" onclick="startCameraAuto()">🔄 點擊啟動 / 重試相機</button>
     <div id="reader"></div>
     <div id="result-box" class="status-idle">相機啟動中，請稍候...</div>
 
@@ -178,6 +193,7 @@
 
         const resultBox = document.getElementById('result-box');
         const cameraSelect = document.getElementById('camera-select');
+        const retryBtn = document.getElementById('btn-retry-camera');
         const html5QrCode = new Html5Qrcode("reader");
         const config = { fps: 10, qrbox: { width: 250, height: 250 } };
 
@@ -287,47 +303,50 @@
             });
         }
 
-        function startCamera(cameraId) {
-            html5QrCode.start(cameraId, config, onScanSuccess)
-                .then(() => {
-                    setResult("請對準 QR Code 進行掃描...", "status-idle");
-                })
-                .catch(err => {
-                    setResult("相機啟動失敗，請確認已授權攝影機權限。", "status-error");
-                });
+        function populateCameraList() {
+            Html5Qrcode.getCameras().then(devices => {
+                if (devices && devices.length > 1) {
+                    cameraSelect.innerHTML = "";
+                    devices.forEach((device, index) => {
+                        const option = document.createElement('option');
+                        option.value = device.id;
+                        option.text = device.label || `相機 ${index + 1}`;
+                        cameraSelect.appendChild(option);
+                    });
+                    cameraSelect.style.display = "inline-block";
+                    cameraSelect.onchange = () => {
+                        resetIdleTimer();
+                        html5QrCode.stop().then(() => {
+                            html5QrCode.start(cameraSelect.value, config, onScanSuccess, () => {})
+                                .then(() => setResult("請對準 QR Code 進行掃描...", "status-idle"))
+                                .catch(e => setResult("切換相機失敗：" + (e.name || e), "status-error"));
+                        }).catch(() => {});
+                    };
+                }
+            }).catch(() => {});
         }
 
-        Html5Qrcode.getCameras().then(devices => {
-            if (devices && devices.length) {
-                let defaultCameraId = devices[0].id;
-                cameraSelect.innerHTML = "";
-
-                devices.forEach((device, index) => {
-                    const option = document.createElement('option');
-                    option.value = device.id;
-                    option.text = device.label || `相機 ${index + 1}`;
-                    cameraSelect.appendChild(option);
-
-                    if (/back|rear|environment/i.test(device.label)) {
-                        defaultCameraId = device.id;
-                    }
-                });
-
-                cameraSelect.value = defaultCameraId;
-                startCamera(defaultCameraId);
-
-                cameraSelect.addEventListener('change', () => {
-                    resetIdleTimer();
-                    html5QrCode.stop().then(() => {
-                        startCamera(cameraSelect.value);
-                    });
-                });
-            } else {
-                setResult("未偵測到可用相機裝置。", "status-error");
+        async function startCameraAuto() {
+            retryBtn.style.display = "none";
+            setResult("正在啟動後鏡頭...", "status-loading");
+            try {
+                await html5QrCode.start({ facingMode: "environment" }, config, onScanSuccess, () => {});
+                setResult("請對準 QR Code 進行掃描...", "status-idle");
+                populateCameraList();
+            } catch (err1) {
+                try {
+                    await html5QrCode.start({ facingMode: "user" }, config, onScanSuccess, () => {});
+                    setResult("已啟動前鏡頭，請對準 QR Code 進行掃描...", "status-idle");
+                    populateCameraList();
+                } catch (err2) {
+                    const errCode = (err2 && err2.name) ? err2.name : String(err2);
+                    setResult("無法讀取相機（" + errCode + "）。\n請確認已用 Safari/Chrome 開啟並允許相機權限。", "status-error");
+                    retryBtn.style.display = "inline-block";
+                }
             }
-        }).catch(err => {
-            setResult("無法讀取相機，請使用 HTTPS 連線並開放權限。", "status-error");
-        });
+        }
+
+        startCameraAuto();
     </script>
 </body>
 </html>
